@@ -103,7 +103,7 @@ The shared entry points are in `scripts/`; they replace workload-specific one-of
 
 ### Generate a greedy recommendation
 
-`scripts/recommend.py` takes an ordered workload CSV, candidate pool, schema/statistics snapshot, a Proposer/Arbiter checkpoint pair, a storage budget, and a view. It runs greedy Proposer→Arbiter decisions, moves only the active role to the accelerator, and writes the selected indexes, per-step decisions, checkpoint updates, storage estimate, and run metadata to JSON.
+`scripts/recommend.py` takes an ordered workload CSV, candidate pool, schema/statistics snapshot, a Proposer/Arbiter checkpoint pair, a storage budget, and a view. It runs greedy Proposer→Arbiter decisions with shared frozen Qwen weights and cached step-invariant workload encodings per role, and writes the selected indexes, per-step decisions, checkpoint updates, storage estimate, and run metadata to JSON.
 
 Example: TPC-DS SF1 without primary keys, using the aligned GRPO update-30 pair and a 20% budget of 204.8 MiB:
 
@@ -154,7 +154,7 @@ proposer, proposer_meta = load_checkpoint(
 )
 ```
 
-For pair inference with constrained GPU memory, use `grpo_rollout.share_frozen_base` to share frozen Qwen parameters and keep role adapters and FuseIA modules independent. `scripts/recommend.py` handles sequential role placement automatically.
+For pair inference with constrained GPU memory, use `grpo_rollout.share_frozen_base` to share frozen Qwen parameters and keep role adapters and FuseIA modules independent. `scripts/recommend.py` shares the frozen base across both roles and precomputes step-invariant semantic/graph caches automatically.
 ### Checkpoint contents
 
 Each role checkpoint includes:
@@ -270,7 +270,7 @@ SFT Proposer 使用 `checkpoints/sft/proposer`；Arbiter 使用相应的 `arbite
 
 #### 生成 greedy 推荐
 
-`scripts/recommend.py` 接收 workload CSV、候选池、schema/统计快照、Proposer/Arbiter checkpoint、预算和视图；按 greedy Proposer→Arbiter 协议生成索引方案，并保存逐步决策、checkpoint update、存储估算和运行信息。推理时两个角色轮流使用 GPU。
+`scripts/recommend.py` 接收 workload CSV、候选池、schema/统计快照、Proposer/Arbiter checkpoint、预算和视图；按 greedy Proposer→Arbiter 协议生成索引方案，并保存逐步决策、checkpoint update、存储估算和运行信息。推理时两个角色共享冻结 Qwen 底座权重，并按角色缓存跨步不变的语义与图编码。
 
 示例：TPC-DS SF1 无主键库，GRPO `(30,30)` checkpoint，20% 预算 204.8 MiB：
 

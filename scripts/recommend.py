@@ -51,7 +51,7 @@ def main():
     if str(args.device).startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; use --device cpu for CPU inference")
     from candidate_pool import OfflineStore, load_pool
-    from grpo_rollout import DecisionEncoder, share_frozen_base, to_device
+    from grpo_rollout import DecisionEncoder, share_frozen_base
     from model_checkpoint import load_checkpoint
     from policy_actions import select_actions
     from policy_inputs import build_context
@@ -82,7 +82,6 @@ def main():
         args.arbiter_checkpoint, device="cpu", backbone_name=str(args.backbone))
     if proposer.config.role != "proposer" or arbiter.config.role != "arbiter":
         raise ValueError("The supplied checkpoints must be a Proposer/Arbiter pair")
-    shared = share_frozen_base(arbiter, proposer)
     proposer.config.max_shortlist = min(proposer.config.max_shortlist, args.shortlist_size)
     encoder = DecisionEncoder(context, pool, stats, proposer.config.chunk_tokens)
     selected = []
@@ -90,24 +89,35 @@ def main():
     stop_reason = "max_steps"
     started = time.perf_counter()
 
-    def infer_one(model, current, candidates, step, role):
-        model.to(args.device)
-        try:
+    try:
+        # Place proposer first, alias arbiter's frozen Qwen weights to
+        # proposer's device tensors, then move only arbiter's lightweight
+        # adapters and side-network modules so both roles stay resident with
+        # one copy of the frozen base model.
+        proposer.to(args.device)
+        shared = share_frozen_base(arbiter, proposer)
+        arbiter.to(args.device)
+        cache_started = time.perf_counter()
+        caches = {
+            "proposer": encoder.build_inference_cache(
+                proposer, args.view, args.device, args.seed),
+            "arbiter": encoder.build_inference_cache(
+                arbiter, args.view, args.device, args.seed),
+        }
+        cache_build_seconds = round(time.perf_counter() - cache_started, 3)
+        rollout_started = time.perf_counter()
+
+        def infer_one(model, current, candidates, step, role):
             encoded = encoder.encode(
                 model.backbone.tokenizer, current, args.budget_mib, candidates,
-                args.view, args.seed + step * 2 + int(role == "arbiter"))
-            encoded = to_device(encoded, args.device)
+                args.view, args.seed + step * 2 + int(role == "arbiter"),
+                inference_cache=caches[role])
             model.eval()
             with torch.inference_mode():
                 return select_actions(
                     model, model(encoded), greedy=True, temperature=1.0,
                     feasibility_mask=args.feasibility_mask)
-        finally:
-            model.to("cpu")
-            if str(args.device).startswith("cuda") and torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
-    try:
         for step in range(args.max_steps):
             legal = store.legal_candidates(selected)
             if not legal:
@@ -155,8 +165,10 @@ def main():
             "arbiter_checkpoint": str(args.arbiter_checkpoint),
             "arbiter_update": arbiter_meta.get("progress", {}).get("update"),
             "shared_frozen_tensors": shared,
-            "device_policy": "one role on accelerator at a time",
+            "device_policy": "both roles resident with shared frozen base; step-invariant semantic/graph tensors cached per role",
             "indexes": selected, "stop_reason": stop_reason, "steps": steps,
+            "cache_build_seconds": cache_build_seconds,
+            "rollout_seconds": round(time.perf_counter() - rollout_started, 3),
             "elapsed_seconds": round(time.perf_counter() - started, 3),
         }
     finally:

@@ -208,8 +208,15 @@ class SemanticStructureModel(nn.Module):
         self.rel_head=nn.Linear(2*d,len(RELATIONS))
 
     def encode(self,batch):
-        semantic=self.backbone(batch['semantic_chunks'])
-        nodes=[self.graph(g) for g in batch['graphs']]
+        # Inference-only cache: step-invariant semantic/graph tensors
+        # precomputed once per (model, view). Training and SFT batches never
+        # set this key, so this branch stays dormant during training.
+        cache = batch.get('inference_cache') if isinstance(batch, dict) else None
+        if cache is not None:
+            semantic, nodes = cache['semantic'], cache['nodes']
+        else:
+            semantic=self.backbone(batch['semantic_chunks'])
+            nodes=[self.graph(g) for g in batch['graphs']]
         state=self.state_encoder(batch['state_features']).unsqueeze(0)
         current=self.backbone.encode_names(batch['current_ids'])
         numeric=self.candidate_numeric(batch['candidate_features'])

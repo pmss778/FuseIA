@@ -20,16 +20,18 @@ import json
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import torch
 
 from candidate_pool import OfflineStore
-from grpo_reward import GRPOReward
 from policy_actions import select_actions
 from policy_data import _index_ids, graph_input
 from policy_inputs import build_state
 from semantic_structure_model import SemanticStructureModel
+
+if TYPE_CHECKING:
+    from grpo_reward import GRPOReward
 
 
 # ---------------------------------------------------------------------------
@@ -83,42 +85,94 @@ class DecisionEncoder:
         self.stats = stats
         self.chunk_tokens = chunk_tokens
         self.graphs = None      # graphs are view-independent: build once
+        self._chunks = {}       # cached per (id(tokenizer), view)
+        self._name_ids = {}     # cached per (id(tokenizer), name)
 
-    def encode(self, tokenizer, current: list, budget: float,
-               candidates: list, view: str, seed: int) -> dict:
+    def _get_graphs(self, seed: int) -> list:
         if self.graphs is None:
             rng = random.Random(seed)
             self.graphs = [graph_input(g, rng, hide_relations=True)
                            for g in self.context["graphs"]]
+        return self.graphs
+
+    def _get_chunks(self, tokenizer, view: str) -> list:
+        key = (id(tokenizer), view)
+        chunks = self._chunks.get(key)
+        if chunks is None:
+            queries = self.context["queries_" + view]
+            chunks = []
+            for qi, q in enumerate(queries):
+                ids = tokenizer.encode("SCHEMA\n" + self.context["schema_" + view] +
+                                       "\nSQL\n" + q["sql"], add_special_tokens=False)
+                ids = ids or [tokenizer.eos_token_id]
+                for start in range(0, len(ids), self.chunk_tokens):
+                    chunks.append({"ids": ids[start:start + self.chunk_tokens],
+                                   "query_index": qi, "offset": start})
+            self._chunks[key] = chunks
+        return chunks
+
+    def _get_index_ids(self, tokenizer, names: list) -> list:
+        tok_id = id(tokenizer)
+        result = []
+        for name in names:
+            key = (tok_id, name)
+            ids = self._name_ids.get(key)
+            if ids is None:
+                ids = _index_ids(tokenizer, [name])[0]
+                self._name_ids[key] = ids
+            result.append(ids)
+        return result
+
+    def build_inference_cache(self, model: SemanticStructureModel, view: str,
+                              device, seed: int) -> dict:
+        """Precompute step-invariant semantic and graph tensors once per (model, view)."""
+        graphs = to_device(self._get_graphs(seed), device)
+        chunks = self._get_chunks(model.backbone.tokenizer, view)
+        model.eval()
+        with torch.inference_mode():
+            semantic = model.backbone(chunks)
+            nodes = [model.graph(g) for g in graphs]
+        return {"semantic": semantic, "nodes": nodes, "graphs": graphs,
+                "chunks": chunks, "device": device}
+
+    def encode(self, tokenizer, current: list, budget: float,
+               candidates: list, view: str, seed: int,
+               inference_cache: dict | None = None) -> dict:
         state = build_state(self.context, self.pool_rows, self.stats,
                             current, budget, candidates)
         k = len(state["candidate_physical"])
-        queries = self.context["queries_" + view]
-        chunks = []
-        for qi, q in enumerate(queries):
-            ids = tokenizer.encode("SCHEMA\n" + self.context["schema_" + view] +
-                                   "\nSQL\n" + q["sql"], add_special_tokens=False)
-            ids = ids or [tokenizer.eos_token_id]
-            for start in range(0, len(ids), self.chunk_tokens):
-                chunks.append({"ids": ids[start:start + self.chunk_tokens],
-                               "query_index": qi, "offset": start})
         names = state["candidate_" + view]
-        return {
-            "semantic_chunks": chunks, "graphs": self.graphs,
-            "candidate_ids": _index_ids(tokenizer, names),
-            "current_ids": _index_ids(tokenizer, state["current_" + view]),
+        if inference_cache is not None:
+            device = inference_cache["device"]
+            graphs = inference_cache["graphs"]
+            chunks = inference_cache["chunks"]
+        else:
+            device = None
+            graphs = self._get_graphs(seed)
+            chunks = self._get_chunks(tokenizer, view)
+        encoded = {
+            "semantic_chunks": chunks, "graphs": graphs,
+            "candidate_ids": self._get_index_ids(tokenizer, names),
+            "current_ids": self._get_index_ids(tokenizer, state["current_" + view]),
             "candidate_features": torch.tensor(state["candidate_features"],
-                                               dtype=torch.float32).reshape(k, -1),
+                                               dtype=torch.float32,
+                                               device=device).reshape(k, -1),
             "candidate_node_links": state["candidate_node_links"],
             "state_features": torch.tensor(state["state_features"],
-                                           dtype=torch.float32),
+                                           dtype=torch.float32, device=device),
             "candidate_mask": torch.tensor(state["candidate_available"],
-                                           dtype=torch.bool),
+                                           dtype=torch.bool, device=device),
             "feasible_mask": torch.tensor(state["candidate_feasible"],
-                                          dtype=torch.bool),
+                                          dtype=torch.bool, device=device),
             "actions": [], "sample_id": "grpo",
             "candidate_physical": state["candidate_physical"],
         }
+        if inference_cache is not None:
+            encoded["inference_cache"] = {
+                "semantic": inference_cache["semantic"],
+                "nodes": inference_cache["nodes"],
+            }
+        return encoded
 
 
 # ---------------------------------------------------------------------------

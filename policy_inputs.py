@@ -145,6 +145,7 @@ def build_context(queries, pool_rows, schema, stats, seed, rename_map=None):
 
 
 _CONTEXT_PROFILE_CACHE = {}
+_TABLE_QUERY_COUNT_CACHE = {}
 
 
 def context_reference_profile(context, pool_rows):
@@ -281,6 +282,9 @@ def _column_filter_count(context, physical):
 
 def _table_query_count(context, table):
     """Distinct queries referencing the table (any column)."""
+    cache_key = (id(context), table.lower())
+    if cache_key in _TABLE_QUERY_COUNT_CACHE:
+        return _TABLE_QUERY_COUNT_CACHE[cache_key]
     from sqlglot import exp
     seen = 0
     queries = context.get('execution_queries') or []
@@ -301,6 +305,7 @@ def _table_query_count(context, table):
                     tables.add(source.name.lower())
         if table.lower() in tables:
             seen += 1
+    _TABLE_QUERY_COUNT_CACHE[cache_key] = seen
     return seen
 
 
